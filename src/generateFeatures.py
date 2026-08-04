@@ -8,14 +8,25 @@ FEATURES_DIR = Path("data/features")
 FEATURES_DIR.mkdir(parents=True, exist_ok=True)
 
 ASSETS = ["es", "nq", "cl"]
+MACRO_ASSETS = ["vix", "tnx"]
 
 
-def add_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
+def load_processed(name: str) -> pd.DataFrame:
+    """Load a cleaned daily series (asset or macro) from data/processed/."""
+    input_path = PROCESSED_DIR / f"{name}_daily_clean.parquet"
 
-    # Ensure sorted by date
+    if not input_path.exists():
+        raise FileNotFoundError(f"Missing file: {input_path}")
+
+    df = pd.read_parquet(input_path)
     df["date"] = pd.to_datetime(df["date"])
     df = df.sort_values("date").reset_index(drop=True)
+    return df
+
+
+def add_technical_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Per-asset price/volume-derived features. No cross-asset or macro joins here."""
+    df = df.copy()
 
     # Basic returns
     df["return_1d"] = df["close"].pct_change()
@@ -37,21 +48,66 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     df["sma_10"] = df["close"].rolling(window=10).mean()
     df["sma_20"] = df["close"].rolling(window=20).mean()
 
-    # Distance from moving averages
+    # Distance from moving averages (pct and z-scored)
     df["close_to_sma_5"] = df["close"] / df["sma_5"] - 1
     df["close_to_sma_10"] = df["close"] / df["sma_10"] - 1
     df["close_to_sma_20"] = df["close"] / df["sma_20"] - 1
+
+    std_5 = df["close"].rolling(window=5).std()
+    std_10 = df["close"].rolling(window=10).std()
+    std_20 = df["close"].rolling(window=20).std()
+    df["z_close_to_sma_5"] = (df["close"] - df["sma_5"]) / std_5
+    df["z_close_to_sma_10"] = (df["close"] - df["sma_10"]) / std_10
+    df["z_close_to_sma_20"] = (df["close"] - df["sma_20"]) / std_20
 
     # Rolling volatility
     df["volatility_5d"] = df["return_1d"].rolling(window=5).std()
     df["volatility_10d"] = df["return_1d"].rolling(window=10).std()
     df["volatility_20d"] = df["return_1d"].rolling(window=20).std()
 
-    # Intraday structure
+    # Rolling skew/kurtosis of returns
+    df["skew_10d"] = df["return_1d"].rolling(window=10).skew()
+    df["skew_20d"] = df["return_1d"].rolling(window=20).skew()
+    df["kurt_10d"] = df["return_1d"].rolling(window=10).kurt()
+    df["kurt_20d"] = df["return_1d"].rolling(window=20).kurt()
+
+    # Intraday / overnight structure
     df["high_low_range"] = (df["high"] - df["low"]) / df["close"]
     df["open_close_range"] = (df["close"] - df["open"]) / df["open"]
+    df["overnight_gap"] = df["open"] / df["close"].shift(1) - 1
 
-    # Volume feautes 
+    # RSI(14)
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.rolling(window=14).mean()
+    avg_loss = loss.rolling(window=14).mean()
+    rs = avg_gain / avg_loss
+    df["rsi_14"] = 100 - (100 / (1 + rs))
+
+    # MACD(12, 26, 9)
+    ema_fast = df["close"].ewm(span=12, adjust=False).mean()
+    ema_slow = df["close"].ewm(span=26, adjust=False).mean()
+    df["macd_line"] = ema_fast - ema_slow
+    df["macd_signal"] = df["macd_line"].ewm(span=9, adjust=False).mean()
+    df["macd_hist"] = df["macd_line"] - df["macd_signal"]
+
+    # Bollinger Bands (20d, 2 std)
+    bb_upper = df["sma_20"] + 2 * std_20
+    bb_lower = df["sma_20"] - 2 * std_20
+    df["bb_width"] = (bb_upper - bb_lower) / df["sma_20"]
+    df["bb_percent_b"] = (df["close"] - bb_lower) / (bb_upper - bb_lower)
+
+    # ATR(14)
+    prev_close = df["close"].shift(1)
+    true_range = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    df["atr_14"] = true_range.rolling(window=14).mean()
+
+    # Volume features
     if "volume" in df.columns:
         df["volume_change"] = df["volume"].pct_change()
         df["volume_sma_5"] = df["volume"].rolling(window=5).mean()
@@ -60,39 +116,105 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
         df["volume_lag_2"] = df["volume_change"].shift(2)
         df["volume_lag_3"] = df["volume_change"].shift(3)
 
-
-    # Target: next-day direction
-    df["target_return_1d"] = df["close"].shift(-1) / df["close"] - 1
-    df["target_direction"] = (df["target_return_1d"] > 0).astype(int)
+        # On-balance volume
+        direction = np.sign(df["close"].diff()).fillna(0)
+        df["obv"] = (direction * df["volume"]).cumsum()
+        df["obv_change_5d"] = df["obv"].pct_change(periods=5)
 
     return df
 
 
-def process_asset(asset_name: str) -> None:
-    input_path = PROCESSED_DIR / f"{asset_name}_daily_clean.parquet"
-    output_path = FEATURES_DIR / f"{asset_name}_features.parquet"
+def add_calendar_features(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["day_of_week"] = df["date"].dt.dayofweek
+    df["day_of_month"] = df["date"].dt.day
+    df["month"] = df["date"].dt.month
+    # Turn-of-month effect: last trading day of the month or first few days of the next
+    df["turn_of_month"] = ((df["date"].dt.is_month_end) | (df["date"].dt.day <= 3)).astype(int)
+    return df
 
-    if not input_path.exists():
-        raise FileNotFoundError(f"Missing file: {input_path}")
 
-    df = pd.read_parquet(input_path)
-    df = add_features(df)
+def add_cross_asset_features(df: pd.DataFrame, asset_name: str, returns_wide: pd.DataFrame) -> pd.DataFrame:
+    """Merge in other assets' same-day returns, a rolling correlation, and an
+    ES/NQ return spread shared across all three assets as a risk-regime signal."""
+    df = df.copy()
+    others = [a for a in ASSETS if a != asset_name]
 
-    # Drop rows with missing values created by rolling windows / shifts
-    df = df.dropna().reset_index(drop=True)
+    for other in others:
+        other_returns = returns_wide[[other]].reset_index().rename(columns={other: f"{other}_return_1d"})
+        df = df.merge(other_returns, on="date", how="left")
+        df[f"corr20_{asset_name}_{other}"] = df["return_1d"].rolling(window=20).corr(df[f"{other}_return_1d"])
 
-    df.to_parquet(output_path, index=False)
+    if "es" in returns_wide.columns and "nq" in returns_wide.columns:
+        spread_df = returns_wide[["es", "nq"]].reset_index()
+        spread_df["es_nq_spread"] = spread_df["es"] - spread_df["nq"]
+        df = df.merge(spread_df[["date", "es_nq_spread"]], on="date", how="left")
 
-    print(f"\nProcessed {asset_name.upper()}")
-    print(f"Saved features to: {output_path}")
-    print(f"Rows: {len(df)}")
-    print(df.head())
-    print(df.tail())
+    return df
+
+
+def add_macro_features(df: pd.DataFrame, vix_df: pd.DataFrame, tnx_df: pd.DataFrame) -> pd.DataFrame:
+    """Left-merge VIX/TNX level + 1d change onto the asset frame, forward-filling
+    the (rare) days where the macro series' calendar doesn't match the asset's."""
+    df = df.copy()
+
+    def _prep_macro(macro_df: pd.DataFrame, prefix: str) -> pd.DataFrame:
+        m = macro_df[["date", "close"]].copy()
+        m = m.rename(columns={"close": f"{prefix}_close"})
+        m[f"{prefix}_change_1d"] = m[f"{prefix}_close"].pct_change()
+        return m
+
+    vix_feat = _prep_macro(vix_df, "vix")
+    tnx_feat = _prep_macro(tnx_df, "tnx")
+
+    df = df.merge(vix_feat, on="date", how="left")
+    df = df.merge(tnx_feat, on="date", how="left")
+
+    macro_cols = ["vix_close", "vix_change_1d", "tnx_close", "tnx_change_1d"]
+    df[macro_cols] = df[macro_cols].ffill()
+
+    return df
+
+
+def add_target(df: pd.DataFrame) -> pd.DataFrame:
+    """Next-day direction target, computed last so it only depends on the
+    asset's own close regardless of what's been merged in above."""
+    df = df.copy()
+    df["target_return_1d"] = df["close"].shift(-1) / df["close"] - 1
+    df["target_direction"] = (df["target_return_1d"] > 0).astype(int)
+    return df
 
 
 def main() -> None:
+    raw_frames = {name: load_processed(name) for name in ASSETS}
+    tech_frames = {name: add_technical_features(df) for name, df in raw_frames.items()}
+
+    # Wide table of same-day returns, aligned by date, for cross-asset features
+    returns_wide = pd.DataFrame({
+        name: tech_frames[name].set_index("date")["return_1d"] for name in ASSETS
+    })
+
+    vix_df = load_processed("vix")
+    tnx_df = load_processed("tnx")
+
     for asset in ASSETS:
-        process_asset(asset)
+        df = tech_frames[asset]
+        df = add_calendar_features(df)
+        df = add_cross_asset_features(df, asset, returns_wide)
+        df = add_macro_features(df, vix_df, tnx_df)
+        df = add_target(df)
+
+        # Drop rows with missing values created by rolling windows / shifts
+        df = df.replace([np.inf, -np.inf], np.nan).dropna().reset_index(drop=True)
+
+        output_path = FEATURES_DIR / f"{asset}_features.parquet"
+        df.to_parquet(output_path, index=False)
+
+        print(f"\nProcessed {asset.upper()}")
+        print(f"Saved features to: {output_path}")
+        print(f"Rows: {len(df)}")
+        print(df.head())
+        print(df.tail())
 
 
 if __name__ == "__main__":

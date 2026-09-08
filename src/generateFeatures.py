@@ -91,6 +91,10 @@ def add_technical_features(df: pd.DataFrame) -> pd.DataFrame:
     df["macd_line"] = ema_fast - ema_slow
     df["macd_signal"] = df["macd_line"].ewm(span=9, adjust=False).mean()
     df["macd_hist"] = df["macd_line"] - df["macd_signal"]
+    # Price-normalized version: macd_hist is in price units and drifts with
+    # the asset's price regime just like the raw SMAs, so it's not usable
+    # as-is across a long, expanding training window.
+    df["macd_hist_pct"] = df["macd_hist"] / df["close"]
 
     # Bollinger Bands (20d, 2 std)
     bb_upper = df["sma_20"] + 2 * std_20
@@ -106,6 +110,8 @@ def add_technical_features(df: pd.DataFrame) -> pd.DataFrame:
         (df["low"] - prev_close).abs(),
     ], axis=1).max(axis=1)
     df["atr_14"] = true_range.rolling(window=14).mean()
+    # Price-normalized version, same rationale as macd_hist_pct above.
+    df["atr_pct"] = df["atr_14"] / df["close"]
 
     # Volume features
     if "volume" in df.columns:
@@ -185,6 +191,24 @@ def add_target(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def add_volatility_target(df: pd.DataFrame, window: int = 20) -> pd.DataFrame:
+    """Volatility-regime target: will tomorrow's move be larger than what's
+    been typical over the trailing `window` days? Threshold is an adaptive
+    rolling median of trailing |return_1d| (not a fixed cutoff), so the
+    label stays balanced (~50/50 by construction, same as a median split)
+    and adapts to each asset's own regime the same way the price-normalized
+    features already do. window=20 matches the existing longest rolling
+    window used elsewhere (sma_20, volatility_20d, corr20, bb 20d), so this
+    doesn't introduce a new warm-up/row-loss floor beyond what's already
+    there. Additive alongside target_direction/target_return_1d — doesn't
+    replace them."""
+    df = df.copy()
+    df["target_abs_return_1d"] = df["target_return_1d"].abs()
+    df["vol_threshold_20"] = df["return_1d"].abs().rolling(window=window).median()
+    df["target_vol_regime"] = (df["target_abs_return_1d"] > df["vol_threshold_20"]).astype(int)
+    return df
+
+
 def main() -> None:
     raw_frames = {name: load_processed(name) for name in ASSETS}
     tech_frames = {name: add_technical_features(df) for name, df in raw_frames.items()}
@@ -203,6 +227,7 @@ def main() -> None:
         df = add_cross_asset_features(df, asset, returns_wide)
         df = add_macro_features(df, vix_df, tnx_df)
         df = add_target(df)
+        df = add_volatility_target(df)
 
         # Drop rows with missing values created by rolling windows / shifts
         df = df.replace([np.inf, -np.inf], np.nan).dropna().reset_index(drop=True)

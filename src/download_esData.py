@@ -1,6 +1,7 @@
 from pathlib import Path
 import pandas as pd
-import yfinance as yf
+
+from market_data import fetch_daily
 
 RAW_DIR = Path("data/raw")
 PROCESSED_DIR = Path("data/processed")
@@ -21,34 +22,7 @@ END = "2026-02-28"
 def main() -> None:
    for ticker, name in TICKERS.items(): 
     
-        df = yf.download(
-            ticker,
-            start=START,
-            end=END,
-            interval="1d",
-            auto_adjust=False,
-            progress=False,
-        )
-
-        if df.empty:
-            raise ValueError(f"No data returned for {ticker}")
-
-        # Flatten column
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = [col[0] for col in df.columns]
-
-        df = df.reset_index()
-        df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
-
-        # Keep only common OHLCV columns if present
-        keep_cols = [c for c in ["date", "open", "high", "low", "close", "adj_close", "volume"] if c in df.columns]
-        df = df[keep_cols].copy()
-
-        # Basic cleaning
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.sort_values("date").drop_duplicates(subset=["date"]).reset_index(drop=True)
-
-        df["ticker"] = name
+        df = fetch_daily(ticker, name, START, END)
 
         # Save raw and processed versions
         raw_path = RAW_DIR / f"{name}_daily_raw.parquet"

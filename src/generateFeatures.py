@@ -5,15 +5,15 @@ import numpy as np
 PROCESSED_DIR = Path("data/processed")
 FEATURES_DIR = Path("data/features")
 
-FEATURES_DIR.mkdir(parents=True, exist_ok=True)
-
 ASSETS = ["es", "nq", "cl"]
 MACRO_ASSETS = ["vix", "tnx"]
 
 
-def load_processed(name: str) -> pd.DataFrame:
-    """Load a cleaned daily series (asset or macro) from data/processed/."""
-    input_path = PROCESSED_DIR / f"{name}_daily_clean.parquet"
+def load_processed(name: str, processed_dir: Path = PROCESSED_DIR) -> pd.DataFrame:
+    """Load a cleaned daily series (asset or macro) from data/processed/
+    (or another directory using the same `{name}_daily_clean.parquet` naming,
+    e.g. data/live/ for the prediction pipeline)."""
+    input_path = Path(processed_dir) / f"{name}_daily_clean.parquet"
 
     if not input_path.exists():
         raise FileNotFoundError(f"Missing file: {input_path}")
@@ -209,8 +209,13 @@ def add_volatility_target(df: pd.DataFrame, window: int = 20) -> pd.DataFrame:
     return df
 
 
-def main() -> None:
-    raw_frames = {name: load_processed(name) for name in ASSETS}
+def build_feature_frames(raw_frames: dict[str, pd.DataFrame], vix_df: pd.DataFrame, tnx_df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Full feature + label construction for every asset, BEFORE any NaN
+    dropping. The most recent row of each asset is kept here even though its
+    labels are undefined (no next-day close yet) — the prediction pipeline
+    needs that row. Note its target_direction/target_vol_regime come out as
+    0 rather than NaN (`(NaN > 0).astype(int)`); target_return_1d is the
+    column that's actually NaN."""
     tech_frames = {name: add_technical_features(df) for name, df in raw_frames.items()}
 
     # Wide table of same-day returns, aligned by date, for cross-asset features
@@ -218,9 +223,7 @@ def main() -> None:
         name: tech_frames[name].set_index("date")["return_1d"] for name in ASSETS
     })
 
-    vix_df = load_processed("vix")
-    tnx_df = load_processed("tnx")
-
+    frames = {}
     for asset in ASSETS:
         df = tech_frames[asset]
         df = add_calendar_features(df)
@@ -228,6 +231,22 @@ def main() -> None:
         df = add_macro_features(df, vix_df, tnx_df)
         df = add_target(df)
         df = add_volatility_target(df)
+        frames[asset] = df
+
+    return frames
+
+
+def main() -> None:
+    FEATURES_DIR.mkdir(parents=True, exist_ok=True)
+
+    raw_frames = {name: load_processed(name) for name in ASSETS}
+    vix_df = load_processed("vix")
+    tnx_df = load_processed("tnx")
+
+    frames = build_feature_frames(raw_frames, vix_df, tnx_df)
+
+    for asset in ASSETS:
+        df = frames[asset]
 
         # Drop rows with missing values created by rolling windows / shifts
         df = df.replace([np.inf, -np.inf], np.nan).dropna().reset_index(drop=True)

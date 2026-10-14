@@ -9,6 +9,7 @@ __pycache__/
 # Virtual environment
 venv/
 .env
+myenv
 
 # Mac
 .DS_Store
@@ -23,3 +24,10 @@ venv/
 
 # VS Code
 .vscode/
+
+CLAUDE.md
+# Prediction pipeline: live data + saved monthly models are regenerable;
+# the prediction log is not (every row is a real out-of-sample prediction).
+data/live/
+models/
+!data/predictions/prediction_log.csv

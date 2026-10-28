@@ -1,0 +1,53 @@
+name: Daily predictions
+
+on:
+  schedule:
+    # 23:30 UTC = 19:30 EDT / 18:30 EST: after predict.py's 18:00 ET
+    # session-complete cutoff in both DST states, same weekday in ET.
+    - cron: "30 23 * * 1-5"
+  workflow_dispatch:
+
+concurrency: daily-predict
+
+permissions:
+  contents: write
+
+jobs:
+  predict:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - id: month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      # Keep the month's models so they're trained once on the first run of
+      # the month and reused after, as in predict.py's get_month_models.
+      - uses: actions/cache@v4
+        with:
+          path: models/
+          key: models-${{ steps.month.outputs.month }}
+
+      - run: python src/predict.py
+
+      - run: python src/predict.py --report
+
+      - name: Commit prediction log
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/predictions/prediction_log.csv
+          if git diff --cached --quiet; then
+            echo "No log changes"
+          else
+            git commit -m "Daily predictions $(date -u +%F)"
+            git pull --rebase
+            git push
+          fi
